@@ -1,4 +1,4 @@
-name: Build Android Saurus
+name: Build Android Saurus (Regex Fix)
 
 on:
   workflow_dispatch:
@@ -9,7 +9,6 @@ jobs:
     
     env:
       RUSTDESK_API_SERVER: ""
-      # Versões fixas para garantir estabilidade
       FLUTTER_VERSION: '3.22.2'
       NDK_VERSION: '25.2.9519653'
 
@@ -19,7 +18,7 @@ jobs:
       with:
         submodules: recursive
 
-    # --- SETUP AMBIENTE ---
+    # --- SETUP ---
     - name: Setup Java
       uses: actions/setup-java@v3
       with:
@@ -37,13 +36,11 @@ jobs:
       with:
         targets: aarch64-linux-android
 
-    # --- INSTALAÇÃO DE DEPENDÊNCIAS DO SISTEMA ---
     - name: Install System Deps
       run: |
         sudo apt-get update
         sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
 
-    # --- CONFIGURAÇÃO DO NDK (CRÍTICO PARA ANDROID) ---
     - name: Setup Android NDK
       uses: android-actions/setup-android@v3
     
@@ -52,7 +49,7 @@ jobs:
         sdkmanager --install "ndk;${{ env.NDK_VERSION }}"
         echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> $GITHUB_ENV
 
-    # --- CACHES (Para não demorar 1 hora) ---
+    # --- CACHES ---
     - name: Cache Cargo
       uses: actions/cache@v4
       with:
@@ -63,11 +60,21 @@ jobs:
           target
         key: ${{ runner.os }}-cargo-android-${{ hashFiles('**/Cargo.lock') }}
 
-    # --- PREPARAÇÃO DO CÓDIGO (IGUAL AO WINDOWS) ---
+    # --- CORREÇÃO DE DEPENDÊNCIAS (MODO AGRESSIVO COM ESPAÇOS) ---
     - name: Fix Flutter Dependencies
       working-directory: ./flutter
       run: |
-        sed -i 's/extended_text: \^14.0.0/extended_text: ^13.0.0/g' pubspec.yaml
+        echo "Verificando arquivo original..."
+        grep "extended_text" pubspec.yaml
+        
+        # CORREÇÃO: O '.*' no inicio pega os espacos da indentacao
+        # Isso garante que ele ache a linha mesmo que tenha espacos antes
+        sed -i 's/.*extended_text:.*/  extended_text: ^13.0.0/' pubspec.yaml
+        
+        echo "Verificando se a troca funcionou:"
+        grep "extended_text" pubspec.yaml
+        
+        # Baixa as dependencias agora com a versao certa
         flutter pub get
 
     - name: Install Codegen
@@ -76,16 +83,14 @@ jobs:
         export PATH="$HOME/.cargo/bin:$PATH"
         flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --rust-output src/bridge_generated.rs
 
-    # --- INJEÇÃO DO SERVIDOR (AQUI ESTÁ O SEGREDO) ---
+    # --- CONFIGURAÇÃO DO SERVIDOR ---
     - name: Inject Server Configuration
       shell: bash
       run: |
-        echo "Configurando servidor..."
+        echo "Injetando configurações do Saurus..."
         CONFIG_FILE="libs/hbb_common/src/config.rs"
         
-        # SEUS DADOS (ID na 443, Relay na 80 - Conforme validado)
-        # Atenção: No Linux usamos 'sed' para substituir texto
-        
+        # ID na 443 (Para passar firewall), Key com =
         SEU_IP="20.195.216.23:443"
         SUA_CHAVE="OJ7QiUrqNu0wM13vDSp4nmAlDu6hy3n8hTI5Wksl2Tc="
         
@@ -93,17 +98,14 @@ jobs:
         sed -i "s/pub const RENDEZVOUS_SERVERS:.*=.*&\[.*\];/pub const RENDEZVOUS_SERVERS: \&'static [\&'static str] = \&[\"$SEU_IP\"];/" $CONFIG_FILE
         
         # Substitui Key
-        # Precisamos escapar as barras e aspas para o sed não quebrar com a chave
         sed -i "s|pub const RS_PUB_KEY:.*=.*;|pub const RS_PUB_KEY: \&'static str = \"$SUA_CHAVE\";|" $CONFIG_FILE
         
-        echo "Verificando alteração:"
+        echo "Verificação:"
         grep "20.195.216.23" $CONFIG_FILE
 
     # --- BUILD ---
     - name: Build Android Libraries (Rust)
-      # Compila o core do RustDesk para arquitetura ARM64 (Celulares modernos)
       run: |
-        # Script oficial do RustDesk para compilar as libs Android
         cd flutter
         ./ndk_arm64.sh
 
