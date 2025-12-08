@@ -1,16 +1,17 @@
-name: Build Saurus Combo (Installer + Portable)
+name: Build Android Saurus
 
 on:
   workflow_dispatch:
 
 jobs:
-  build-windows:
-    runs-on: windows-2022
+  build-android:
+    runs-on: ubuntu-22.04
     
     env:
-      LIBCLANG_PATH: "C:\\Program Files\\LLVM\\bin"
-      RUSTDESK_API_SERVER: "" 
-      VCPKG_BINARY_SOURCES: "clear;default,readwrite"
+      RUSTDESK_API_SERVER: ""
+      # Versões fixas para garantir estabilidade
+      FLUTTER_VERSION: '3.22.2'
+      NDK_VERSION: '25.2.9519653'
 
     steps:
     - name: Checkout source code
@@ -18,183 +19,102 @@ jobs:
       with:
         submodules: recursive
 
-    # --- CACHES ---
-    - name: Cache Rust Dependencies
-      uses: swatinem/rust-cache@v2
+    # --- SETUP AMBIENTE ---
+    - name: Setup Java
+      uses: actions/setup-java@v3
       with:
-        workspaces: .
-
-    - name: Cache VCPKG Archives
-      uses: actions/cache@v4
-      with:
-        path: C:\Users\runneradmin\AppData\Local\vcpkg\archives
-        key: vcpkg-archives-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
-        restore-keys: |
-          vcpkg-archives-${{ runner.os }}-
-
-    - name: Cache Flutter Packages
-      uses: actions/cache@v4
-      with:
-        path: |
-          flutter/.pub-cache
-          flutter/.dart_tool
-        key: flutter-pub-${{ runner.os }}-${{ hashFiles('flutter/pubspec.yaml') }}
-        restore-keys: |
-          flutter-pub-${{ runner.os }}-
-
-    # --- SETUP ---
-    - name: Setup Rust
-      uses: dtolnay/rust-toolchain@stable
+        distribution: 'temurin'
+        java-version: '17'
 
     - name: Setup Flutter
       uses: subosito/flutter-action@v2
       with:
-        flutter-version: '3.22.2'
+        flutter-version: ${{ env.FLUTTER_VERSION }}
         channel: 'stable'
 
-    - name: Install LLVM & Inno Setup
-      run: |
-        choco install llvm -y
-        choco install innosetup -y
-        echo "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
-      shell: powershell
+    - name: Setup Rust
+      uses: dtolnay/rust-toolchain@stable
+      with:
+        targets: aarch64-linux-android
 
-    # --- CONFIGURAÇÃO (Mantendo o que deu certo) ---
-    - name: Inject Server Configuration
-      shell: powershell
+    # --- INSTALAÇÃO DE DEPENDÊNCIAS DO SISTEMA ---
+    - name: Install System Deps
       run: |
-        Write-Host "Configurando servidor..."
-        $ConfigFile = "libs/hbb_common/src/config.rs"
-        
-        # ID Server na 443 (Para passar firewall), Key com =
-        $SeuIP = "20.195.216.23:443" 
-        $SuaChave = "OJ7QiUrqNu0wM13vDSp4nmAlDu6hy3n8hTI5Wksl2Tc=" 
-        
-        if (Test-Path $ConfigFile) {
-           $content = Get-Content $ConfigFile -Raw
-           $content = $content -replace '(?s)pub const RENDEZVOUS_SERVERS:.*?;', "pub const RENDEZVOUS_SERVERS: &'static [&'static str] = &[`"$SeuIP`"];"
-           $content = $content -replace '(?s)pub const RS_PUB_KEY:.*?;', "pub const RS_PUB_KEY: &'static str = `"$SuaChave`";"
-           Set-Content -Path $ConfigFile -Value $content -Encoding UTF8
-        } else { exit 1 }
+        sudo apt-get update
+        sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev liblzma-dev
 
-    # --- PREPARAÇÃO ---
+    # --- CONFIGURAÇÃO DO NDK (CRÍTICO PARA ANDROID) ---
+    - name: Setup Android NDK
+      uses: android-actions/setup-android@v3
+    
+    - name: Install NDK
+      run: |
+        sdkmanager --install "ndk;${{ env.NDK_VERSION }}"
+        echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> $GITHUB_ENV
+
+    # --- CACHES (Para não demorar 1 hora) ---
+    - name: Cache Cargo
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/bin
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-cargo-android-${{ hashFiles('**/Cargo.lock') }}
+
+    # --- PREPARAÇÃO DO CÓDIGO (IGUAL AO WINDOWS) ---
     - name: Fix Flutter Dependencies
       working-directory: ./flutter
-      shell: powershell
       run: |
-        $File = "pubspec.yaml"
-        $Content = Get-Content $File -Raw
-        $NewContent = $Content -replace 'extended_text:.*', 'extended_text: ^13.0.0'
-        Set-Content -Path $File -Value $NewContent -Encoding UTF8
+        sed -i 's/extended_text: \^14.0.0/extended_text: ^13.0.0/g' pubspec.yaml
+        flutter pub get
 
-    - name: Prepare Flutter Dependencies
-      working-directory: ./flutter
-      run: flutter pub get
-      shell: cmd
-
-    - name: Install Flutter Rust Bridge Codegen
+    - name: Install Codegen
       run: |
         cargo install flutter_rust_bridge_codegen --version 1.80.1 --features uuid
-      shell: powershell
-
-    - name: Generate Bridge Code
-      shell: powershell
-      run: |
-        $env:PATH += ";C:\Users\runneradmin\.cargo\bin"
+        export PATH="$HOME/.cargo/bin:$PATH"
         flutter_rust_bridge_codegen --rust-input src/flutter_ffi.rs --dart-output flutter/lib/generated_bridge.dart --rust-output src/bridge_generated.rs
 
-    - name: Install C++ Libs (VCPKG)
-      shell: powershell
+    # --- INJEÇÃO DO SERVIDOR (AQUI ESTÁ O SEGREDO) ---
+    - name: Inject Server Configuration
+      shell: bash
       run: |
-        vcpkg install --triplet x64-windows-static
-        $BaseDir = Get-Location
-        $IncludePath = Join-Path $BaseDir "vcpkg_installed\x64-windows-static\include"
-        $LibPath = Join-Path $BaseDir "vcpkg_installed\x64-windows-static\lib"
-        echo "BINDGEN_EXTRA_CLANG_ARGS=-I$IncludePath" >> $env:GITHUB_ENV
-        echo "CPATH=$IncludePath" >> $env:GITHUB_ENV
-        echo "RUSTFLAGS=-L native=$LibPath" >> $env:GITHUB_ENV
-        echo "VCPKG_ROOT=$BaseDir" >> $env:GITHUB_ENV
+        echo "Configurando servidor..."
+        CONFIG_FILE="libs/hbb_common/src/config.rs"
+        
+        # SEUS DADOS (ID na 443, Relay na 80 - Conforme validado)
+        # Atenção: No Linux usamos 'sed' para substituir texto
+        
+        SEU_IP="20.195.216.23:443"
+        SUA_CHAVE="OJ7QiUrqNu0wM13vDSp4nmAlDu6hy3n8hTI5Wksl2Tc="
+        
+        # Substitui ID Server
+        sed -i "s/pub const RENDEZVOUS_SERVERS:.*=.*&\[.*\];/pub const RENDEZVOUS_SERVERS: \&'static [\&'static str] = \&[\"$SEU_IP\"];/" $CONFIG_FILE
+        
+        # Substitui Key
+        # Precisamos escapar as barras e aspas para o sed não quebrar com a chave
+        sed -i "s|pub const RS_PUB_KEY:.*=.*;|pub const RS_PUB_KEY: \&'static str = \"$SUA_CHAVE\";|" $CONFIG_FILE
+        
+        echo "Verificando alteração:"
+        grep "20.195.216.23" $CONFIG_FILE
 
     # --- BUILD ---
-    - name: Build RustDesk
-      run: python build.py --flutter
-      env:
-        VCPKG_DEFAULT_TRIPLET: "x64-windows-static"
-    
-    # --- GERAR INSTALADOR E PORTÁTIL ---
-    - name: Create Installer and Portable
-      shell: powershell
+    - name: Build Android Libraries (Rust)
+      # Compila o core do RustDesk para arquitetura ARM64 (Celulares modernos)
       run: |
-        Write-Host "Organizando arquivos..."
-        
-        # 1. Prepara area limpa (Stage)
-        $StageDir = "Staging_Area"
-        New-Item -ItemType Directory -Force -Path $StageDir
-        
-        # 2. Encontra os arquivos gerados
-        $Files = Get-ChildItem -Path . -Recurse -Filter "rustdesk.exe" | Where-Object { $_.FullName -notmatch "vcpkg" } | Select-Object -First 1
-        $SourceFolder = $Files.Directory.FullName
-        
-        # 3. Copia apenas o necessario (Exe + DLLs + Data)
-        Copy-Item "$SourceFolder\rustdesk.exe" $StageDir
-        Copy-Item "$SourceFolder\*.dll" $StageDir
-        if (Test-Path "$SourceFolder\data") { Copy-Item "$SourceFolder\data" $StageDir -Recurse }
-        
-        # --- PARTE A: VERSÃO PORTÁTIL ---
-        Write-Host "Criando versao Portatil..."
-        $PortableDir = "Saurus_Portable"
-        New-Item -ItemType Directory -Force -Path $PortableDir
-        
-        # Copia do Stage para o Portatil
-        Copy-Item "$StageDir\*" $PortableDir -Recurse
-        
-        # Na versao portatil, podemos renomear o executavel para ficar bonito
-        # Pois o usuario vai clicar direto nele
-        Rename-Item "$PortableDir\rustdesk.exe" "SaurusRemote.exe"
-        
-        # --- PARTE B: VERSÃO INSTALADOR ---
-        Write-Host "Criando Instalador..."
-        
-        # Script Inno Setup (Aponta para Staging_Area com nome original rustdesk.exe)
-        $IssContent = @"
-        [Setup]
-        AppName=RustDesk
-        AppVersion=1.2.4
-        DefaultDirName={autopf}\RustDesk
-        DefaultGroupName=RustDesk
-        UninstallDisplayIcon={app}\rustdesk.exe
-        Compression=lzma2
-        SolidCompression=yes
-        OutputDir=.
-        OutputBaseFilename=Saurus_Instalador
-        PrivilegesRequired=lowest
+        # Script oficial do RustDesk para compilar as libs Android
+        cd flutter
+        ./ndk_arm64.sh
 
-        [Files]
-        Source: "Staging_Area\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+    - name: Build APK (Flutter)
+      working-directory: ./flutter
+      run: |
+        flutter build apk --release --target-platform android-arm64 --no-tree-shake-icons
 
-        [Icons]
-        Name: "{group}\RustDesk"; Filename: "{app}\rustdesk.exe"
-        Name: "{autodesktop}\RustDesk"; Filename: "{app}\rustdesk.exe"; Tasks: desktopicon
-
-        [Tasks]
-        Name: "desktopicon"; Description: "Criar atalho na Area de Trabalho"; GroupDescription: "Atalhos:"; Flags: unchecked
-        "@
-        
-        Set-Content -Path "setup.iss" -Value $IssContent -Encoding ASCII
-        & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" setup.iss
-
-    # --- UPLOADS ---
-    
-    # 1. Sobe o Instalador Unico
-    - name: Upload Installer (Single File)
+    # --- UPLOAD ---
+    - name: Upload APK
       uses: actions/upload-artifact@v4
       with:
-        name: Saurus-Instalador
-        path: Saurus_Instalador.exe
-
-    # 2. Sobe a Pasta Portatil (Zip)
-    - name: Upload Portable (Folder)
-      uses: actions/upload-artifact@v4
-      with:
-        name: Saurus-Portable
-        path: Saurus_Portable
+        name: Saurus-Remote-Android
+        path: flutter/build/app/outputs/flutter-apk/app-release.apk
